@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""Maintain zero-copy Integrated and Hybrid aliases for Omarchy's Limine UKI."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import tempfile
+
+
+CONFIG = Path(os.environ.get("LIMINE_GPU_CONFIG", "/boot/limine.conf"))
+UKI = Path(os.environ.get("LIMINE_GPU_UKI", "/boot/EFI/Linux/omarchy_linux.efi"))
+MACHINE_ID_FILE = Path(os.environ.get("LIMINE_GPU_MACHINE_ID", "/etc/machine-id"))
+
+INTEGRATED_TITLE = "Integrated - Battery and Everyday"
+HYBRID_TITLE = "Hybrid - NVIDIA"
+MANAGED_MARKER = "gpu-mode-alias="
+
+
+def fail(message: str) -> None:
+    print(f"limine-gpu-mode-entries: {message}", file=sys.stderr)
+    raise SystemExit(100)
+
+
+def entry_depth(line: str) -> int | None:
+    stripped = line.lstrip()
+    if not stripped.startswith("/"):
+        return None
+    return len(stripped) - len(stripped.lstrip("/"))
+
+
+def replace_global(lines: list[str], key: str, value: str) -> None:
+    matches = [i for i, line in enumerate(lines) if re.match(rf"^\s*{re.escape(key)}\s*:", line)]
+    if len(matches) != 1:
+        fail(f"expected exactly one {key}: setting, found {len(matches)}")
+    lines[matches[0]] = f"{key}: {value}\n"
+
+
+def find_os_range(lines: list[str], machine_id: str) -> tuple[int, int]:
+    candidates: list[tuple[int, int]] = []
+    for start, line in enumerate(lines):
+        if entry_depth(line) != 1:
+            continue
+        end = next(
+            (i for i in range(start + 1, len(lines)) if entry_depth(lines[i]) == 1),
+            len(lines),
+        )
+        block = "".join(lines[start:end])
+        if f"machine-id={machine_id}" in block:
+            candidates.append((start, end))
+    if len(candidates) != 1:
+        fail(f"expected one OS entry for machine-id {machine_id}, found {len(candidates)}")
+    return candidates[0]
+
+
+def child_ranges(lines: list[str], os_start: int, os_end: int) -> list[tuple[int, int]]:
+    starts = [i for i in range(os_start + 1, os_end) if entry_depth(lines[i]) == 2]
+    return [
+        (start, starts[index + 1] if index + 1 < len(starts) else os_end)
+        for index, start in enumerate(starts)
+    ]
+
+
+def entry_preamble(lines: list[str], start: int, end: int) -> list[str]:
+    """Return an entry's own options, excluding any nested child entries."""
+    nested_start = next(
+        (i for i in range(start + 1, end) if entry_depth(lines[i]) is not None),
+        end,
+    )
+    return lines[start:nested_start]
+
+
+def value_from_block(block: list[str], key: str) -> str:
+    values = []
+    for line in block:
+        match = re.match(rf"^\s*{re.escape(key)}\s*:\s*(.*?)\s*$", line)
+        if match:
+            values.append(match.group(1))
+    if len(values) != 1:
+        fail(f"canonical linux entry has {len(values)} {key}: values")
+    return values[0]
+
+
+def uki_blake2b(path: Path) -> str:
+    digest = hashlib.blake2b()
+    with path.open("rb") as file:
+        for chunk in iter(lambda: file.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def alias(title: str, mode: str, path: str, cmdline: str) -> list[str]:
+    return [
+        f"  //{title}\n",
+        "  ### Managed by /etc/boot/hooks/post.d/80-limine-gpu-mode-entries\n",
+        f"  comment: {mode} GPU mode\n",
+        f"  comment: {MANAGED_MARKER}{mode.lower()}\n",
+        "  protocol: efi\n",
+        f"  path: {path}\n",
+        f"  cmdline: {cmdline} supergfxd.mode={mode}\n",
+        "\n",
+    ]
+
+
+def main() -> None:
+    if not CONFIG.is_file():
+        fail(f"missing config: {CONFIG}")
+    if not UKI.is_file():
+        fail(f"missing canonical UKI: {UKI}")
+    if not MACHINE_ID_FILE.is_file():
+        fail(f"missing machine-id: {MACHINE_ID_FILE}")
+
+    machine_id = MACHINE_ID_FILE.read_text().strip()
+    lines = CONFIG.read_text().splitlines(keepends=True)
+    os_start, os_end = find_os_range(lines, machine_id)
+    children = child_ranges(lines, os_start, os_end)
+
+    canonical = [
+        (start, end)
+        for start, end in children
+        if "comment: kernel-id=linux" in "".join(entry_preamble(lines, start, end))
+    ]
+    if len(canonical) != 1:
+        fail(f"expected one canonical kernel-id=linux entry, found {len(canonical)}")
+
+    canonical_start, canonical_end = canonical[0]
+    canonical_block = entry_preamble(lines, canonical_start, canonical_end)
+    path = value_from_block(canonical_block, "path")
+    cmdline = value_from_block(canonical_block, "cmdline")
+
+    if "/EFI/Linux/omarchy_linux.efi#" not in path:
+        fail(f"unexpected canonical UKI path: {path}")
+    path_hash = path.rsplit("#", 1)[-1]
+    if not re.fullmatch(r"[0-9a-fA-F]{128}", path_hash):
+        fail("canonical UKI path does not contain a 128-digit BLAKE2b hash")
+    actual_hash = uki_blake2b(UKI)
+    if path_hash.lower() != actual_hash:
+        fail("canonical UKI path hash does not match the installed UKI")
+    if "cryptdevice=" not in cmdline or "root=" not in cmdline:
+        fail("canonical command line is missing encryption or root parameters")
+    if "supergfxd.mode=" in cmdline:
+        fail("canonical command line unexpectedly already selects a GPU mode")
+
+    # Remove any aliases from a previous run, working backward to retain indices.
+    managed = [
+        (start, end)
+        for start, end in children
+        if MANAGED_MARKER in "".join(entry_preamble(lines, start, end))
+    ]
+    for start, end in reversed(managed):
+        del lines[start:end]
+
+    # Locate the canonical entry again after removals and insert both aliases before it.
+    os_start, os_end = find_os_range(lines, machine_id)
+    children = child_ranges(lines, os_start, os_end)
+    canonical_starts = [
+        start
+        for start, end in children
+        if "comment: kernel-id=linux" in "".join(entry_preamble(lines, start, end))
+    ]
+    if len(canonical_starts) != 1:
+        fail("canonical entry became ambiguous while refreshing aliases")
+    insertion = canonical_starts[0]
+    lines[insertion:insertion] = (
+        alias(INTEGRATED_TITLE, "Integrated", path, cmdline)
+        + alias(HYBRID_TITLE, "Hybrid", path, cmdline)
+    )
+
+    replace_global(lines, "timeout", "4")
+    replace_global(lines, "default_entry", f"Omarchy/{INTEGRATED_TITLE}")
+
+    remember_matches = [
+        i for i, line in enumerate(lines) if re.match(r"^\s*remember_last_entry\s*:", line)
+    ]
+    if len(remember_matches) > 1:
+        fail(f"found {len(remember_matches)} remember_last_entry settings")
+    if remember_matches:
+        lines[remember_matches[0]] = "remember_last_entry: no\n"
+    else:
+        default_index = next(
+            i for i, line in enumerate(lines) if re.match(r"^\s*default_entry\s*:", line)
+        )
+        lines.insert(default_index + 1, "remember_last_entry: no\n")
+
+    mode = stat.S_IMODE(CONFIG.stat().st_mode)
+    fd, temporary_name = tempfile.mkstemp(prefix="limine.conf.gpu-mode.", dir=CONFIG.parent)
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(fd, "w") as file:
+            file.writelines(lines)
+            file.flush()
+            os.fsync(file.fileno())
+        os.chmod(temporary, mode)
+        os.replace(temporary, CONFIG)
+        directory_fd = os.open(CONFIG.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+    print(
+        "limine-gpu-mode-entries: refreshed Integrated (default) and Hybrid aliases"
+    )
+
+
+if __name__ == "__main__":
+    main()
