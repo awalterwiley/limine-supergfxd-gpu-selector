@@ -5,8 +5,10 @@ using `supergfxd`, without duplicating the Unified Kernel Image (UKI).
 
 The included post-generation hook discovers the canonical Limine entry, reuses
 its UKI path and kernel command line, and appends the case-sensitive
-`supergfxd.mode=Integrated` or `supergfxd.mode=Hybrid` parameter. It also keeps
-the aliases current when a kernel upgrade changes the UKI hash.
+`supergfxd.mode=Integrated` or `supergfxd.mode=Hybrid` parameter. The Integrated
+entry also blocks early NVIDIA autoloading until `supergfxd` can remove the PCI
+device. The hook keeps both aliases current when a kernel upgrade changes the
+UKI hash.
 
 This was developed and boot-tested on an ASUS ROG Zephyrus G14 running Omarchy,
 Hyprland, Limine, and `supergfxctl` 5.2.7. The hook is intentionally strict: it
@@ -96,12 +98,21 @@ sudo /etc/boot/hooks/post.d/80-limine-gpu-mode-entries
 ```
 
 Review `/boot/limine.conf` and confirm the two aliases have the same `path:` and
-base `cmdline:` as the generated `//linux` entry. The only command-line
-difference should be the final `supergfxd.mode=` parameter.
+base `cmdline:` as the generated `//linux` entry. Hybrid should append only
+`supergfxd.mode=Hybrid`. Integrated should append `supergfxd.mode=Integrated`
+and a `modprobe.blacklist=` covering the NVIDIA graphics modules and Nouveau.
+
+The per-boot blacklist is important after a Hybrid boot. Hybrid mode leaves the
+real-root modprobe configuration ready for NVIDIA, so udev or
+`systemd-modules-load` can otherwise initialize the driver before `supergfxd`
+processes the next Integrated selection. It is deliberately absent from the
+Hybrid entry.
 
 ### 5. Reboot and test both modes
 
-Test **Integrated** first, then **Hybrid**. After each boot:
+Test **Integrated**, then **Hybrid**, then return directly to **Integrated**.
+That final Hybrid-to-Integrated transition is the key race test. After each
+boot:
 
 ```bash
 supergfxctl -g
@@ -119,8 +130,10 @@ not needed.
 
 The [`examples`](examples/) directory contains:
 
-- a udev rule that creates a stable `/dev/dri/intel-igpu` symlink;
-- UWSM environment variables that pin Hyprland and Mesa/Vulkan to Intel;
+- udev rules that create stable `/dev/dri/intel-igpu` and
+  `/dev/dri/nvidia-dgpu` symlinks;
+- UWSM environment variables that keep Integrated Intel-only and include the
+  NVIDIA KMS device only in Hybrid for dGPU-wired outputs;
 - a `prime-run` wrapper for explicit NVIDIA offload.
 
 **Adapt the PCI address and driver selection to your machine.** Find the iGPU
@@ -135,7 +148,7 @@ mode.
 3. Extracts that entry's UKI path and command line.
 4. Verifies the 128-digit BLAKE2b suffix against the installed UKI.
 5. Removes aliases from previous runs and recreates them before the canonical
-   entry.
+   entry. The Integrated alias receives a per-boot NVIDIA kmod blacklist.
 6. Atomically replaces `limine.conf`, preserving its permissions.
 
 Environment variables make isolated testing possible:
@@ -163,6 +176,8 @@ Then restore any initramfs and `supergfxd` changes you made and run
 
 - `Integrated` and `Hybrid` are case-sensitive with `supergfxctl` 5.2.7.
 - NVIDIA modules loaded before `supergfxd` can prevent a clean mode change.
+- A plain Integrated boot test is insufficient: verify Hybrid-to-Integrated,
+  because Hybrid intentionally changes the persistent modprobe configuration.
 - HDMI or USB-C ports wired to NVIDIA may not work in Integrated mode.
 - The current parser targets Omarchy's generated Limine layout, not arbitrary
   hand-written Limine configurations.

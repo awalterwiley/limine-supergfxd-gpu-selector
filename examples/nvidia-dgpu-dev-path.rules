@@ -1,0 +1,2 @@
+# Replace 0000:01:00.0 with the PCI address reported for your dGPU by lspci -D.
+KERNEL=="card*", KERNELS=="0000:01:00.0", SUBSYSTEM=="drm", SUBSYSTEMS=="pci", SYMLINK+="dri/nvidia-dgpu"

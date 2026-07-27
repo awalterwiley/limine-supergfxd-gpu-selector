@@ -19,6 +19,9 @@ MACHINE_ID_FILE = Path(os.environ.get("LIMINE_GPU_MACHINE_ID", "/etc/machine-id"
 INTEGRATED_TITLE = "Integrated - Battery and Everyday"
 HYBRID_TITLE = "Hybrid - NVIDIA"
 MANAGED_MARKER = "gpu-mode-alias="
+INTEGRATED_MODULE_BLACKLIST = (
+    "nvidia,nvidia_drm,nvidia_modeset,nvidia_uvm,nouveau"
+)
 
 
 def fail(message: str) -> None:
@@ -94,6 +97,10 @@ def uki_blake2b(path: Path) -> str:
 
 
 def alias(title: str, mode: str, path: str, cmdline: str) -> list[str]:
+    mode_options = f" supergfxd.mode={mode}"
+    if mode == "Integrated":
+        mode_options += f" modprobe.blacklist={INTEGRATED_MODULE_BLACKLIST}"
+
     return [
         f"  //{title}\n",
         "  ### Managed by /etc/boot/hooks/post.d/80-limine-gpu-mode-entries\n",
@@ -101,7 +108,7 @@ def alias(title: str, mode: str, path: str, cmdline: str) -> list[str]:
         f"  comment: {MANAGED_MARKER}{mode.lower()}\n",
         "  protocol: efi\n",
         f"  path: {path}\n",
-        f"  cmdline: {cmdline} supergfxd.mode={mode}\n",
+        f"  cmdline: {cmdline}{mode_options}\n",
         "\n",
     ]
 
